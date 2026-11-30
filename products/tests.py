@@ -3,6 +3,7 @@ from decimal import Decimal
 from django.core.exceptions import ValidationError
 from django.test import TestCase
 
+from .forms import ProductForm
 from .models import Product
 from .validators import (
     InstrumentPriceValidator,
@@ -69,6 +70,41 @@ class ProductValidationTests(TestCase):
         product.save()
 
         self.assertTrue(Product.objects.filter(pk=product.pk).exists())
+
+
+class ProductFormTests(TestCase):
+    def form_data(self, **overrides):
+        data = {
+            "name": "Гітара",
+            "instrument_type": "Струнний",
+            "brand": "yamaha",
+            "material": "Дерево",
+            "price": "1200.00",
+        }
+        data.update(overrides)
+        return data
+
+    def test_name_clean_rejects_short_names_in_ukrainian(self):
+        form = ProductForm(data=self.form_data(name="12"))
+
+        self.assertFalse(form.is_valid())
+        error = form.errors.as_data()["name"][0]
+        self.assertEqual(error.code, "name_too_short")
+        self.assertIn("Назва інструмента", str(error))
+
+    def test_brand_clean_normalizes_value(self):
+        form = ProductForm(data=self.form_data(brand="  yamaha  "))
+
+        self.assertTrue(form.is_valid(), form.errors)
+        self.assertEqual(form.cleaned_data["brand"], "Yamaha")
+
+    def test_form_clean_adds_cross_field_error_to_name(self):
+        form = ProductForm(data=self.form_data(name="Саксофон", instrument_type="Ударний"))
+
+        self.assertFalse(form.is_valid())
+        error = form.errors.as_data()["name"][0]
+        self.assertEqual(error.code, "name_does_not_match_type")
+        self.assertIn("Для ударного інструмента", str(error))
 
 
 class ProductViewsTests(TestCase):
