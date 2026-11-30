@@ -9,6 +9,17 @@ class ProductForm(forms.ModelForm):
         model = Product
         fields = ["name", "instrument_type", "brand", "material", "price"]
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        for field in self.fields.values():
+            field.error_messages.update(
+                {
+                    "required": "Це поле обов’язкове.",
+                    "invalid": "Введіть коректне значення.",
+                    "max_length": "Значення задовге.",
+                }
+            )
+
     def clean_name(self):
         name = self.cleaned_data["name"].strip()
         if len(name) < 3:

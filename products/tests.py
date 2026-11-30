@@ -1,7 +1,10 @@
 from decimal import Decimal
+from unittest.mock import patch
 
+from django.conf import settings
 from django.core.exceptions import ValidationError
-from django.test import TestCase
+from django.test import Client, TestCase
+from django.urls import reverse
 
 from .forms import ProductForm
 from .models import Product
@@ -34,6 +37,7 @@ class ProductValidationTests(TestCase):
             validator(Decimal("5001"))
 
         self.assertEqual(error.exception.code, "invalid_instrument_price")
+        self.assertIn("Ціна музичного інструмента", str(error.exception))
         self.assertEqual(validator, InstrumentPriceValidator(10, 5000))
         self.assertNotEqual(validator, InstrumentPriceValidator())
         self.assertEqual(
@@ -97,6 +101,14 @@ class ProductFormTests(TestCase):
 
         self.assertTrue(form.is_valid(), form.errors)
         self.assertEqual(form.cleaned_data["brand"], "Yamaha")
+        product = form.save()
+        self.assertEqual(Product.objects.get(pk=product.pk).brand, "Yamaha")
+
+    def test_required_field_errors_are_in_ukrainian(self):
+        form = ProductForm(data={})
+
+        self.assertFalse(form.is_valid())
+        self.assertIn("Це поле обов’язкове.", str(form.errors))
 
     def test_form_clean_adds_cross_field_error_to_name(self):
         form = ProductForm(data=self.form_data(name="Саксофон", instrument_type="Ударний"))
@@ -142,3 +154,59 @@ class ProductViewsTests(TestCase):
             self.assertTrue(product.brand)
             self.assertTrue(product.material)
             self.assertGreater(product.price, 0)
+
+    @patch(
+        "products.views.random.choice",
+        side_effect=["Струнний", "Гітара", "Yamaha", "Клен"],
+    )
+    def test_replenish_uses_wood_for_string_instruments(self, random_choice):
+        response = self.client.get("/replenish/1")
+        product = Product.objects.latest("id")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(product.material, "Клен")
+        product.full_clean()
+
+
+class ProductDeletionTests(TestCase):
+    def setUp(self):
+        self.product = Product.objects.create(
+            name="Гітара для видалення",
+            instrument_type="Струнний",
+            brand="Yamaha",
+            material="Дерево",
+            price=Decimal("1000.00"),
+        )
+        self.url = reverse("delete_product", args=[self.product.pk])
+
+    def test_get_displays_confirmation_without_deleting(self):
+        response = self.client.get(self.url)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, self.product.name)
+        self.assertContains(response, '<form method="post">', html=False)
+        self.assertContains(response, 'name="csrfmiddlewaretoken"', html=False)
+        self.assertTrue(Product.objects.filter(pk=self.product.pk).exists())
+
+    def test_delete_requires_csrf_and_post_then_shows_success_message(self):
+        client = Client(enforce_csrf_checks=True)
+        client.get(self.url)
+
+        rejected = client.post(self.url)
+        self.assertEqual(rejected.status_code, 403)
+        self.assertTrue(Product.objects.filter(pk=self.product.pk).exists())
+
+        csrf_token = client.cookies["csrftoken"].value
+        response = client.post(
+            self.url,
+            {"csrfmiddlewaretoken": csrf_token},
+            follow=True,
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.redirect_chain, [("/products", 302)])
+        self.assertFalse(Product.objects.filter(pk=self.product.pk).exists())
+        self.assertContains(response, "Товар «Гітара для видалення» видалено.")
+
+    def test_validation_language_is_ukrainian(self):
+        self.assertEqual(settings.LANGUAGE_CODE, "uk")
