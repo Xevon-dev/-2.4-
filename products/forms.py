@@ -7,7 +7,14 @@ from .models import Product
 class ProductForm(forms.ModelForm):
     class Meta:
         model = Product
-        fields = ["name", "instrument_type", "brand", "material", "price"]
+        fields = [
+            "name",
+            "instrument_type",
+            "brand",
+            "material",
+            "price",
+            "category",
+        ]
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)

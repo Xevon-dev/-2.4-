@@ -1,13 +1,17 @@
+import uuid
 from decimal import Decimal
 from unittest.mock import patch
 
 from django.conf import settings
 from django.core.exceptions import ValidationError
+from django.db import IntegrityError, connection, transaction
+from django.db.models.deletion import ProtectedError
 from django.test import Client, TestCase
 from django.urls import reverse
+from django.utils import timezone
 
 from .forms import ProductForm
-from .models import Product
+from .models import BaseTrackedModel, Category, InventoryRecord, Product, Warehouse
 from .validators import (
     InstrumentPriceValidator,
     validate_instrument_type,
@@ -52,6 +56,7 @@ class ProductValidationTests(TestCase):
             brand="Yamaha",
             material="Метал",
             price=Decimal("1000.00"),
+            category=Category.objects.get(name="Струнний"),
         )
 
         with self.assertRaises(ValidationError) as error:
@@ -69,6 +74,7 @@ class ProductValidationTests(TestCase):
             brand="Yamaha",
             material="Метал",
             price=Decimal("1000.00"),
+            category=Category.objects.get(name="Струнний"),
         )
 
         product.save()
@@ -84,6 +90,7 @@ class ProductFormTests(TestCase):
             "brand": "yamaha",
             "material": "Дерево",
             "price": "1200.00",
+            "category": str(Category.objects.get(name="Струнний").pk),
         }
         data.update(overrides)
         return data
@@ -119,6 +126,95 @@ class ProductFormTests(TestCase):
         self.assertIn("Для ударного інструмента", str(error))
 
 
+class InventoryModelTests(TestCase):
+    def setUp(self):
+        self.category = Category.objects.get(name="Струнний")
+        self.warehouse = Warehouse.objects.first()
+        self.product = Product.objects.create(
+            name="Тестова модель",
+            instrument_type="Струнний",
+            brand="Yamaha",
+            material="Дерево",
+            price=Decimal("1000.00"),
+            category=self.category,
+        )
+
+    def test_base_model_is_abstract_and_all_models_have_tracking_fields(self):
+        self.assertTrue(BaseTrackedModel._meta.abstract)
+        self.assertNotIn(
+            BaseTrackedModel._meta.db_table,
+            connection.introspection.table_names(),
+        )
+        record = InventoryRecord.objects.create(
+            product=self.product,
+            warehouse=self.warehouse,
+            quantity=5,
+            min_required=3,
+        )
+        for instance in (self.category, self.warehouse, self.product, record):
+            self.assertIsInstance(instance.uuid, uuid.UUID)
+            self.assertIsNotNone(instance.created_at)
+            self.assertIsNotNone(instance.updated_at)
+
+    def test_category_path_and_parent_set_null(self):
+        root = Category.objects.create(name="Смичкові")
+        branch = Category.objects.create(name="Скрипки", parent=root)
+        leaf = Category.objects.create(name="Акустичні", parent=branch)
+
+        self.assertEqual(leaf.full_path(), "Смичкові → Скрипки → Акустичні")
+
+        branch.delete()
+        leaf.refresh_from_db()
+        self.assertIsNone(leaf.parent)
+        self.assertEqual(leaf.full_path(), "Акустичні")
+
+    def test_category_protects_products(self):
+        with self.assertRaises(ProtectedError):
+            self.category.delete()
+
+    def test_product_and_inventory_pairs_are_unique(self):
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                Product.objects.create(
+                    name=self.product.name,
+                    instrument_type="Струнний",
+                    brand="Fender",
+                    material="Дерево",
+                    price=Decimal("1200.00"),
+                    category=self.category,
+                )
+
+        InventoryRecord.objects.create(
+            product=self.product,
+            warehouse=self.warehouse,
+            quantity=4,
+            min_required=2,
+        )
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                InventoryRecord.objects.create(
+                    product=self.product,
+                    warehouse=self.warehouse,
+                    quantity=3,
+                    min_required=2,
+                )
+
+    def test_inventory_record_updates_product_warehouses_and_cascades(self):
+        record = InventoryRecord.objects.create(
+            product=self.product,
+            warehouse=self.warehouse,
+            quantity=1,
+            min_required=5,
+        )
+        self.assertEqual(list(self.product.warehouses.all()), [self.warehouse])
+        self.assertTrue(record.is_below_minimum())
+        record.quantity = 5
+        self.assertFalse(record.is_below_minimum())
+
+        self.product.delete()
+        self.assertFalse(InventoryRecord.objects.filter(pk=record.pk).exists())
+
+
 class ProductViewsTests(TestCase):
     def test_initial_inventory_has_ten_products(self):
         self.assertEqual(Product.objects.count(), 10)
@@ -130,6 +226,7 @@ class ProductViewsTests(TestCase):
             brand="Yamaha",
             material="Дерево",
             price=Decimal("1250.50"),
+            category=Category.objects.get(name="Струнний"),
         )
 
         response = self.client.get("/products")
@@ -176,6 +273,7 @@ class ProductDeletionTests(TestCase):
             brand="Yamaha",
             material="Дерево",
             price=Decimal("1000.00"),
+            category=Category.objects.get(name="Струнний"),
         )
         self.url = reverse("delete_product", args=[self.product.pk])
 
@@ -210,3 +308,72 @@ class ProductDeletionTests(TestCase):
 
     def test_validation_language_is_ukrainian(self):
         self.assertEqual(settings.LANGUAGE_CODE, "uk")
+
+
+class InventoryViewsTests(TestCase):
+    def test_post_replenish_creates_valid_unique_records(self):
+        before = timezone.now()
+        response = self.client.post(reverse("inventory_replenish", args=[5]))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.content.decode(), "Додано 5 записів")
+        records = list(InventoryRecord.objects.all())
+        self.assertEqual(len(records), 5)
+        self.assertEqual(len({(r.product_id, r.warehouse_id) for r in records}), 5)
+        for record in records:
+            self.assertTrue(1 <= record.quantity <= 50)
+            self.assertTrue(2 <= record.min_required <= 10)
+            self.assertGreaterEqual(record.last_restock, before)
+            self.assertLessEqual(record.last_restock, timezone.now())
+
+        self.client.post(reverse("inventory_replenish", args=[5]))
+        records = list(InventoryRecord.objects.all())
+        self.assertEqual(len(records), 10)
+        self.assertEqual(len({(r.product_id, r.warehouse_id) for r in records}), 10)
+
+    def test_replenish_requires_post(self):
+        response = self.client.get(reverse("inventory_replenish", args=[1]))
+
+        self.assertEqual(response.status_code, 405)
+        self.assertEqual(InventoryRecord.objects.count(), 0)
+
+    def test_inventory_page_lists_stock_details(self):
+        product = Product.objects.first()
+        warehouse = Warehouse.objects.first()
+        InventoryRecord.objects.create(
+            product=product,
+            warehouse=warehouse,
+            quantity=7,
+            min_required=4,
+        )
+
+        response = self.client.get(reverse("inventory_list"))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, product.name)
+        self.assertContains(response, warehouse.title)
+        self.assertContains(response, "<td>7</td>", html=False)
+        self.assertContains(response, "<td>4</td>", html=False)
+
+    def test_alert_page_shows_only_low_stock_in_red(self):
+        products = list(Product.objects.order_by("id")[:2])
+        warehouse = Warehouse.objects.first()
+        InventoryRecord.objects.create(
+            product=products[0],
+            warehouse=warehouse,
+            quantity=1,
+            min_required=5,
+        )
+        InventoryRecord.objects.create(
+            product=products[1],
+            warehouse=warehouse,
+            quantity=8,
+            min_required=5,
+        )
+
+        response = self.client.get(reverse("inventory_alerts"))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, products[0].name)
+        self.assertNotContains(response, products[1].name)
+        self.assertContains(response, 'style="background-color: #ffcccc;"', html=False)

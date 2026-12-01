@@ -20,3 +20,10 @@ python manage.py runserver
 
 `full_clean()` запускає перевірки моделі, а `save()` сам їх не запускає.
 Запустити тести: `python manage.py test`.
+
+## ДЗ 2.8
+
+- Додано категорії та ієрархію `Category.parent`.
+- Додано склади й записи залишків `InventoryRecord`.
+- Сторінки `/inventory` та `/inventory/alerts`.
+- Поповнення: `POST /inventory/replenish/5`.
